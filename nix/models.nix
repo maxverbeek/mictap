@@ -1,7 +1,7 @@
 pkgs: {
-  whisper = pkgs.fetchurl {
-    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
-    hash = "sha256-OUIhcJzVrR9AxG5gMcphvOiJMebgiMGIKUxtWlX/p+I=";
+  asr = pkgs.fetchurl {
+    url = "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q5_k.gguf";
+    hash = "sha256-8T684l8Tmiz/cFWxhaVCOLxj9H+EnKQc7cVZKpdhu0E=";
   };
   vad = pkgs.fetchurl {
     url = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";

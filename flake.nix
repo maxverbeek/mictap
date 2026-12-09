@@ -29,6 +29,7 @@
           ];
           postInstall = "mkdir -p $out/share && cp -r web $out/share/mictap-web";
         };
+        crispasr = pkgs.callPackage ./nix/crispasr.nix { };
       });
 
       devShells = forAllSystems (pkgs: {
@@ -43,11 +44,12 @@
               clippy
               rustfmt
               rust-analyzer
+              (callPackage ./nix/crispasr.nix { })
               whisper-cpp
               ffmpeg-headless
             ];
             buildInputs = [ pkgs.sherpa-onnx ];
-            MICTAP_WHISPER_MODEL = models.whisper;
+            MICTAP_ASR_MODEL = models.asr;
             MICTAP_VAD_MODEL = models.vad;
             MICTAP_SEG_MODEL = models.segmentation;
             MICTAP_EMB_MODEL = models.embedding;

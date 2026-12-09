@@ -17,7 +17,7 @@ pub struct Outputs {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Track {
-    /// whisper's, within the recording.
+    /// The transcriber's, within the recording.
     pub segments: Vec<Segment>,
     /// sherpa's, within the recording; empty until diarized.
     pub turns: Vec<Turn>,
@@ -282,7 +282,7 @@ fn slice<'a>(r: &Line, words: &'a [String], s: i64, e: i64) -> impl Iterator<Ite
 
 /// Whether room segment `s` echoes the remote segments within `NEAR_MS` of it: token Jaccard
 /// at least `threshold` with one of them whole, or with the remote words spoken in its time
-/// span, since whisper splits the same speech differently on each track.
+/// span, since the same speech is split differently on each track.
 fn is_echo(s: &Line, remote: &[(&Line, Vec<String>)], threshold: f64) -> bool {
     let words = words(&s.text);
     let own: HashSet<&str> = words.iter().map(String::as_str).collect();
@@ -360,10 +360,10 @@ const MIN_RUN_MS: i64 = 1_000;
 const SNAP_WORDS: usize = 2;
 
 /// Segment `[s, e)` as `(start_ms, end_ms, text, speaker)` lines, cut where the speaker
-/// changes, since whisper segments often span a reply. The speaker of each word is the one
+/// changes, since a segment can span a reply. The speaker of each word is the one
 /// its share of the segment overlaps most.
-// ponytail: words spread evenly over the segment, as drop_echoes does; whisper-cli's token
-// timestamps (-ojf) would place cuts better if they land mid-phrase.
+// ponytail: words spread evenly over the segment, as drop_echoes does; the model's own word
+// times (transcribe.rs keeps only sentence times) would place cuts better if they were stored.
 fn split(turns: &[Turn], s: i64, e: i64, text: &str) -> Vec<(i64, i64, String, usize)> {
     let Some(whole) = assign(turns, s, e) else {
         return vec![];

@@ -6,18 +6,18 @@ Domain terms used across the code and docs.
 - **Track**: `room` (the mic) or `remote` (the meeting app's playback). Tracks are
   transcribed and diarized separately and never clustered together.
 - **Window**: a stretch of a track's audio, at most 30 s, cut on speech pauses; the unit
-  whisper transcribes.
+  Transcribe 2 transcribes.
 - **Model outputs**: what the models produced for a recording, per track, before the app
-  interprets it: whisper's **segments** (times and text), sherpa's **turns** (times
+  interprets it: the transcriber's **segments** (times and text), sherpa's **turns** (times
   and sherpa's own cluster id), and one CAM++ **embedding** per turn. Never modified;
   the segments expire a configurable number of days (shorter than the audio) after the
   recording is done, the turns are kept. Everything the app shows is **derived** from
   them and kept durably.
 - **Rediarize**: discard a recording's turns and embeddings, run sherpa and CAM++ on its
-  audio again, and derive anew. Needs the audio; whisper's segments are kept, or
+  audio again, and derive anew. Needs the audio; the segments are kept, or
   transcribed again when they expired.
-- **Segment**: one piece of whisper output within a window. Often spans a reply by
-  someone else.
+- **Segment**: one sentence of a window's transcript, timed by its first and last word.
+  Can span a reply by someone else.
 - **Turn**: one stretch of a track attributed to a single sherpa cluster.
 - **Cluster**: a group of turns the app treats as one speaker, after folding sherpa's
   fragments and merging alike ones. Its mean embedding is kept.

@@ -31,7 +31,7 @@ fn write_meta(dir: &Path, finished: bool) {
     std::fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
 }
 
-/// Needs ffmpeg, whisper-cli, whisper-vad-speech-segments and
+/// Needs ffmpeg, crispasr, whisper-vad-speech-segments and
 /// sherpa-onnx-offline-speaker-diarization on PATH, and the MICTAP_*_MODEL env vars.
 #[tokio::test]
 #[ignore]

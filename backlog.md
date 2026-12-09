@@ -58,6 +58,9 @@ and Piper TTS clips for Dutch. Results in `local/spike.md`.
 - [x] Learn names: store the embedding when a speaker is named, match new
   clusters against the library, pre-fill speaker properties. Older transcripts'
   blanks are not filled (decided: no, for now).
+- [x] Transcribe 2 (2B, Q5_K, clean mode, through CrispASR) instead of whisper: picked in
+  28 of 33 blind windows against whisper turbo, and 4.2x realtime against 1.24x.
+  No prompt, so `vocabulary.md` is gone.
 
 ## Later
 

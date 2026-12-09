@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     status TEXT NOT NULL DEFAULT 'receiving',
     vault_path TEXT,
     finished INTEGER NOT NULL DEFAULT 0,
+    -- Unused since Transcribe 2; kept so a rollback to the whisper version still runs.
     lang TEXT,
     error TEXT,
     -- Failed attempts at the current step; see fail().
@@ -18,7 +19,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     retry_at INTEGER NOT NULL DEFAULT 0,
     -- audio.ogg: NULL until mixed down, then 'ready', 'failed' or 'expired'.
     audio TEXT,
-    -- Unix ms it became done; whisper's segments expire MICTAP_OUTPUTS_DAYS later.
+    -- Unix ms it became done; the segments expire MICTAP_OUTPUTS_DAYS later.
     done_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS file_progress (
@@ -42,7 +43,7 @@ CREATE TABLE IF NOT EXISTS windows (
     done INTEGER NOT NULL DEFAULT 0
 );
 -- Model outputs (CONTEXT.md), never modified. start_ms/end_ms are within the recording.
--- whisper's.
+-- The transcriber's.
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY,
     recording TEXT NOT NULL REFERENCES recordings(id),
@@ -317,7 +318,7 @@ pub fn finish(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(conn.execute("UPDATE recordings SET finished = 1 WHERE id = ?1", params![id])? == 1)
 }
 
-/// Deletes whisper's segments of recordings done more than `MICTAP_OUTPUTS_DAYS` (default 7)
+/// Deletes the segments of recordings done more than `MICTAP_OUTPUTS_DAYS` (default 7)
 /// before `now_ms`. Their lines and turns stay.
 pub fn expire_outputs(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
     let days: i64 = std::env::var("MICTAP_OUTPUTS_DAYS")

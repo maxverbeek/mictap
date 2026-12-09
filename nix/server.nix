@@ -11,6 +11,8 @@ let
   models = import ./models.nix pkgs;
   port = lib.last (lib.splitString ":" cfg.listen);
   tools = with pkgs; [
+    cfg.crispasr
+    # For whisper-vad-speech-segments.
     whisper-cpp
     sherpa-onnx
     ffmpeg-headless
@@ -25,6 +27,13 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       defaultText = lib.literalExpression "mictap.packages.\${system}.default";
       description = "The mictap package.";
+    };
+
+    crispasr = mkOption {
+      type = types.package;
+      default = pkgs.callPackage ./crispasr.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ./crispasr.nix { }";
+      description = "The CrispASR package, which runs the speech recognition model.";
     };
 
     listen = mkOption {
@@ -79,11 +88,11 @@ in
     };
 
     models = {
-      whisper = mkOption {
+      asr = mkOption {
         type = types.path;
-        default = models.whisper;
-        defaultText = "ggml-large-v3-turbo-q5_0.bin";
-        description = "whisper.cpp model (ggml).";
+        default = models.asr;
+        defaultText = "cohere-transcribe-2-q5_k.gguf";
+        description = "Speech recognition model: a Cohere Transcribe 2 GGUF for CrispASR.";
       };
       vad = mkOption {
         type = types.path;
@@ -150,7 +159,7 @@ in
         MICTAP_URL = cfg.url;
         MICTAP_VAULT = cfg.outputDir;
         MICTAP_WEB = "${cfg.web}";
-        MICTAP_WHISPER_MODEL = "${cfg.models.whisper}";
+        MICTAP_ASR_MODEL = "${cfg.models.asr}";
         MICTAP_VAD_MODEL = "${cfg.models.vad}";
         MICTAP_SEG_MODEL = "${cfg.models.segmentation}";
         MICTAP_EMB_MODEL = "${cfg.models.embedding}";
@@ -167,7 +176,7 @@ in
         packages = tools ++ [
           pkgs.tzdata
           cfg.web
-          cfg.models.whisper
+          cfg.models.asr
           cfg.models.vad
           cfg.models.segmentation
           cfg.models.embedding

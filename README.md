@@ -7,7 +7,7 @@ never reads your edits back.
 
 ```text
 laptop (mictap daemon) --byte ranges over tailnet--> homeserver (mictap server)
-                                                   |  whisper + diarization
+                                                   |  Transcribe 2 + diarization
                                                    v
                                      /srv/vault/mictap/*.md
                                                    |  Remotely Save
@@ -67,13 +67,15 @@ meeting instead of after it.
   (`whisper-vad-speech-segments`, silero v5.1.2) into windows of at most
   30 s. A window closes once 2 s of audio follow it or the recording is
   finished. Upload byte ranges are arbitrary cuts and never used as windows.
-- One `whisper-cli` process per window (nixpkgs whisper.cpp,
-  `large-v3-turbo-q5_0`, greedy, `-t 4`), one window at a time. Model load
-  is about 1% of a window, so no resident server. See `local/spike.md`.
-- Language is detected per window with a sticky bias: the first window
-  detected at p >= 0.8 seeds it, and it only switches at p >= 0.8. Short
-  code-switches are left to the model (in practice they get dropped).
-- `mictap/vocabulary.md` is fed to whisper as the initial prompt.
+- One `crispasr` process per window ([CrispASR](https://github.com/CrispStrobe/CrispASR)
+  with Cohere Transcribe 2, the 2B model at Q5_K, greedy, `-t 4`), one window
+  at a time, about 4x realtime. Model load is a small share of a window, so
+  no resident server.
+- The transcript mode is `clean`: fillers and false starts are left out.
+- The model detects the language itself, per window. It takes no prompt, so
+  there is no vocabulary file.
+- The model returns a window as one piece with a time per word; the words are
+  grouped into sentences, and each sentence is stored as a segment.
 - **Every track is transcribed and diarized separately**: room speakers
   (mic) and remote speakers (app) are never clustered together. Diarization
   runs once per track over the whole recording after it finishes, so labels
@@ -89,11 +91,11 @@ meeting instead of after it.
   kept in SQLite. No pyannote Python: its models are gated.
 - Tracks are merged chronologically and each line is tagged `room` or
   `remote`.
-- The models' outputs (whisper's segments, sherpa's turns, one embedding per
+- The models' outputs (the transcriber's segments, sherpa's turns, one embedding per
   turn) are stored as produced and never modified; lines, clusters and their
   mean embeddings are derived from them (`server/src/assemble.rs`) after every
   transcribed window and after diarization. See `CONTEXT.md` for the terms.
-  Whisper's segments are deleted `MICTAP_OUTPUTS_DAYS` (default 7) after a
+  The segments are deleted `MICTAP_OUTPUTS_DAYS` (default 7) after a
   recording is done; what was derived stays, and so do the turns, which
   naming lines weighs anew (see Learning names). `GET /recordings/{id}/outputs`
   exports the outputs as JSON, to replay a real meeting when tuning assembly.
@@ -130,8 +132,6 @@ link: http://homeserver:8765/#01J8X...
 - Filenames are `YYYY-MM-DD HHMM Meeting.md`. Rename freely: the server finds
   transcripts by `id`, not by filename. A file moved out of `mictap/` or
   deleted is not written again.
-- **`mictap/vocabulary.md`** is the one file the server reads: words whisper
-  keeps getting wrong (names, clients, jargon), one per line.
 
 ## Learning names
 
@@ -222,8 +222,8 @@ whether the audio is still kept) plus anything not uploaded yet.
 finished recording's audio and state from the server, including the voices
 learned from its named speakers, leaving the transcript.
 `mictap rediarize <id>` runs sherpa and CAM++ on a finished recording again
-while its audio is kept (after a diarization change), and whisper too once its
-segments have expired: its turns and speaker names are dropped, the lines are
+while its audio is kept (after a diarization change), and the transcriber too once
+its segments have expired: its turns and speaker names are dropped, the lines are
 derived anew and embedded again, its voices are taught anew from its line
 names (which are kept), names are pre-filled anew from other recordings, and
 the transcript is rewritten.
@@ -298,7 +298,7 @@ Plain HTTP, tailnet only. No login, so cross-site browser requests (by
   (`"?"` for mixed or unsure, `null` or `""` clears it), learns its voice and
   rewrites the transcript. 404 for an unknown recording, 409 until done.
   Answers `{"voices": 1}`, or 0 without a line voice once the turns expired.
-- `GET /recordings/{id}/outputs`: its model outputs per track (whisper
+- `GET /recordings/{id}/outputs`: its model outputs per track (transcribed
   segments, sherpa turns with their embeddings), until they expire.
 - `GET /recordings/{id}/known`: everything name resolution reads for it (its
   events, lines, clusters, turns and line voices, and every recording's

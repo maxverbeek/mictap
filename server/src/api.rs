@@ -513,8 +513,8 @@ async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<S
     }
 }
 
-/// Runs sherpa and CAM++ on a finished recording's audio again (and whisper, if its segments
-/// expired). Its turns and speaker names are dropped, line names kept; its lines stay until
+/// Runs sherpa and CAM++ on a finished recording's audio again (and the transcriber, if its
+/// segments expired). Its turns and speaker names are dropped, line names kept; its lines stay until
 /// derived anew, its voices are taught anew then, names are pre-filled anew from other
 /// recordings' voices, and the transcript is rewritten.
 async fn rediarize(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<StatusCode> {
@@ -538,7 +538,7 @@ async fn rediarize(State(app): State<Arc<App>>, Path(id): Path<String>) -> Resul
     let tx = db.transaction()?;
     tx.execute("DELETE FROM turns WHERE recording = ?1", [&id])?;
     tx.execute("DELETE FROM line_voices WHERE recording = ?1", [&id])?;
-    // whisper's segments expired: transcribe the audio again too.
+    // The segments expired: transcribe the audio again too.
     tx.execute(
         "UPDATE windows SET done = 0 WHERE recording = ?1
          AND NOT EXISTS (SELECT 1 FROM segments WHERE recording = ?1)",
