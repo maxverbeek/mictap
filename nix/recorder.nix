@@ -42,6 +42,7 @@ in
       type = types.listOf types.str;
       default = [
         "zen"
+        "firefox"
         "chromium"
         "chrome"
         "zoom"
