@@ -228,6 +228,7 @@ fn events_from_names(conn: &Connection) -> anyhow::Result<()> {
                 answer: Answer::parse(Some(name)),
                 heard,
                 scope: Scope::Label,
+                was: None,
             });
         }
         let line_names: Vec<(String, i64, i64, String)> = tx
@@ -239,6 +240,7 @@ fn events_from_names(conn: &Connection) -> anyhow::Result<()> {
                 track,
                 span: Span { start_ms, end_ms },
                 answer: Answer::parse(Some(&name)),
+                was: None,
             });
         }
         for e in &events {

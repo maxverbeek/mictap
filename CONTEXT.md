@@ -69,7 +69,7 @@ Domain terms used across the code and docs.
   - **Unknown**: neither, the two disagree (the ones to check), or a line name `?`. Shows `?`.
 - **Event**: one thing done to a recording's names: a label confirmed (with the snippets
   heard, and whether its whole track was named at once), a line named or cleared, a line
-  seen, a rediarize. Appended to the recording's log in order and never edited: the only
+  seen, a rediarize, a forget (everything named before it is dropped), guesses written. Appended to the recording's log in order and never edited: the only
   truth about names. Voices are a cache of what the log teaches, rebuilt at startup.
 - **Known**: everything name resolution reads for one recording: its events, lines,
   clusters, turns and line voices, plus the voices of every recording. Exported as JSON to
@@ -82,4 +82,12 @@ Domain terms used across the code and docs.
   attendees from them and the other recordings' voices. Pure, like assembly; the thresholds
   and the split and mixed rules live in it and nowhere else, and a change to them applies
   to what was taught before.
-- **Transcript**: the note written to the vault; derived, never read back.
+- **Pin**: a guess as the transcript shows it, kept by track and time like a line name. In
+  force until written again, a line is named over it, its label is answered, or a rediarize.
+  A guess without a pin of the same name is **unwritten**: the page shows it in orange.
+  Written (an event, with why): all of them at the first transcript (fresh), the ones a
+  naming in the recording changed (followed), and all again when the user asks (accepted).
+- **Transcript**: the note written to the vault; derived, never read back (but for the
+  one-time adoption of older notes' names as pins). Shows what was taught, else the pin,
+  else a confirmed label's name on the lines guessed as it; guesses changed by what other
+  recordings taught wait until the user has them written.

@@ -22,7 +22,10 @@ use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::names::{Answer, Event, Span};
+use crate::{
+    names::{Answer, Event, Span},
+    vault::Guesses,
+};
 
 pub struct App {
     dir: PathBuf,
@@ -44,6 +47,7 @@ impl App {
         // stamp the rules and skip when unchanged if this gets slow.
         crate::names::rebuild(&db)?;
         let vault = std::env::var_os("MICTAP_VAULT").map_or_else(|| dir.join("vault"), PathBuf::from);
+        crate::vault::adopt(&db, &vault)?;
         let web = std::env::var_os("MICTAP_WEB").map_or_else(|| "web".into(), PathBuf::from);
         Ok(Self {
             dir,
@@ -73,6 +77,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/recordings/{id}/meta", put(put_meta))
         .route("/recordings/{id}/finish", post(finish))
         .route("/recordings/{id}/rediarize", post(rediarize))
+        .route("/recordings/{id}/rewrite", post(rewrite))
+        .route("/recordings/{id}/forget", post(forget))
         .route("/recordings/{id}/outputs", get(outputs))
         .route("/recordings/{id}/known", get(known))
         .route("/r/{id}/audio.ogg", get(audio))
@@ -329,15 +335,15 @@ fn date(app: &App, started_ms: Option<i64>) -> Option<String> {
 async fn show(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>> {
     check_name(&id)?;
     let db = app.db.lock().await;
-    type Row = (Option<i64>, String, Option<String>);
+    type Row = (Option<i64>, String, Option<String>, Option<String>);
     let row: Option<Row> = db
         .query_row(
-            "SELECT started_ms, status, audio FROM recordings WHERE id = ?1",
+            "SELECT started_ms, status, audio, vault_path FROM recordings WHERE id = ?1",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((started_ms, status, audio)) = row else {
+    let Some((started_ms, status, audio, note)) = row else {
         return Err(Error(StatusCode::NOT_FOUND, format!("no recording {id}")));
     };
     let library = crate::names::library(&db)?;
@@ -348,12 +354,21 @@ async fn show(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Jso
     let (status, done_ms, total_ms) = crate::vault::progress(&app, &db, &id, &status, segs)?;
     let r = crate::names::resolve(&known, &crate::names::Rules::from_env());
     let [taught, guessed, unknown] = r.counts();
+    // Whether the transcript is still in the vault, so the page can say where it differs.
+    let note = note.is_some_and(|n| matches!(crate::vault::locate(&app.vault, &id, Some(&n)), Ok(Some(_))));
     Ok(Json(json!({
         "id": id, "date": date(&app, started_ms), "status": status, "done_ms": done_ms,
-        "total_ms": total_ms, "audio": audio, "editable": editable, "progress": progress,
+        "total_ms": total_ms, "audio": audio, "editable": editable, "progress": progress, "note": note,
         "speakers": r.speakers, "lines": r.lines, "teachable": r.teachable,
         "counts": { "taught": taught, "guessed": guessed, "unknown": unknown },
     })))
+}
+
+/// `id` as it resolves now.
+fn resolved(db: &Connection, id: &str) -> Result<crate::names::Resolved> {
+    let library = crate::names::library(db)?;
+    let known = crate::names::load(db, id, &library)?;
+    Ok(crate::names::resolve(&known, &crate::names::Rules::from_env()))
 }
 
 /// 404 for an unknown recording, 409 unless it is done.
@@ -387,20 +402,31 @@ async fn name_line(
     if !matches!(l.track.as_str(), "room" | "remote") || l.start_ms >= l.end_ms {
         return Err(Error(StatusCode::BAD_REQUEST, "bad line".into()));
     }
-    let event = Event::LineNamed {
-        track: l.track,
-        span: Span {
-            start_ms: l.start_ms,
-            end_ms: l.end_ms,
-        },
-        answer: Answer::parse(l.name.as_deref()),
+    let span = Span {
+        start_ms: l.start_ms,
+        end_ms: l.end_ms,
     };
+    let before;
     let voices = {
         let db = app.db.lock().await;
         done(&db, &id)?;
+        let r = resolved(&db, &id)?;
+        before = crate::vault::shown(&r);
+        let was = r
+            .lines
+            .into_iter()
+            .find(|x| x.line.track == l.track && span.holds((x.line.start_ms + x.line.end_ms) / 2))
+            .filter(|x| x.state == crate::names::State::Guessed)
+            .and_then(|x| x.name);
+        let event = Event::LineNamed {
+            track: l.track,
+            span,
+            answer: Answer::parse(l.name.as_deref()),
+            was,
+        };
         crate::names::record(&db, &id, &[event])?[0]
     };
-    crate::vault::write(&app, &id).await?;
+    crate::vault::write(&app, &id, Guesses::Followed(before)).await?;
     Ok(Json(json!({ "voices": voices })))
 }
 
@@ -427,21 +453,26 @@ async fn name_speakers(
         return Err(Error(StatusCode::BAD_REQUEST, format!("not a speaker label: {l}")));
     }
     let labels: Vec<String> = names.keys().cloned().collect();
-    let events: Vec<Event> = names
-        .into_iter()
-        .map(|(label, n)| Event::Confirmed {
-            label,
-            answer: Answer::parse(Some(&n.name)),
-            heard: n.heard,
-            scope: n.scope,
-        })
-        .collect();
+    let before;
     let learned = {
         let db = app.db.lock().await;
         done(&db, &id)?;
+        let r = resolved(&db, &id)?;
+        before = crate::vault::shown(&r);
+        let mut speakers = r.speakers;
+        let events: Vec<Event> = names
+            .into_iter()
+            .map(|(label, n)| Event::Confirmed {
+                was: speakers.remove(&label).and_then(|s| s.suggested),
+                label,
+                answer: Answer::parse(Some(&n.name)),
+                heard: n.heard,
+                scope: n.scope,
+            })
+            .collect();
         crate::names::record(&db, &id, &events)?
     };
-    crate::vault::write(&app, &id).await?;
+    crate::vault::write(&app, &id, Guesses::Followed(before)).await?;
     let learned: serde_json::Map<String, Value> = labels
         .into_iter()
         .zip(learned)
@@ -511,6 +542,28 @@ async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<S
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(StatusCode::NO_CONTENT),
     }
+}
+
+/// Writes every guess to the transcript as it resolves now: guesses changed by what was
+/// taught in other recordings since they were written wait for this.
+async fn rewrite(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<StatusCode> {
+    check_name(&id)?;
+    done(&*app.db.lock().await, &id)?;
+    crate::vault::write(&app, &id, Guesses::Accepted).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Drops every name confirmed in a recording, line names included, and the voices they
+/// taught, and rewrites the transcript: all of it is guessed anew from other recordings.
+async fn forget(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<StatusCode> {
+    check_name(&id)?;
+    {
+        let db = app.db.lock().await;
+        done(&db, &id)?;
+        crate::names::record(&db, &id, &[Event::Forgotten])?;
+    }
+    crate::vault::write(&app, &id, Guesses::Fresh).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Runs sherpa and CAM++ on a finished recording's audio again (and the transcriber, if its
@@ -1031,12 +1084,24 @@ mod tests {
             "one voice per correct heard snippet"
         );
         let note = std::fs::read_dir(&app.vault).unwrap().next().unwrap().unwrap().path();
-        let text = std::fs::read_to_string(note).unwrap();
+        let text = std::fs::read_to_string(&note).unwrap();
         assert!(text.contains("attendees: [\"[[Max]]\"]\n"), "{text}");
         assert!(
             text.contains("**Max** (room, ") && text.contains("**?** (room, "),
             "{text}"
         );
+        drop(db);
+
+        let (s, _) = send(&app, "POST", "/recordings/r2/rewrite", b"").await;
+        assert_eq!(s, StatusCode::CONFLICT, "not done");
+        std::fs::write(&note, "---\nid: r1\n---\nstale\n").unwrap();
+        let (s, _) = send(&app, "POST", "/recordings/r1/rewrite", b"").await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert!(std::fs::read_to_string(&note).unwrap().contains("**Max** (room, "));
+        let (s, _) = send(&app, "POST", "/recordings/r1/forget", b"").await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let text = std::fs::read_to_string(&note).unwrap();
+        assert!(text.contains("attendees: []\n") && !text.contains("Max"), "{text}");
     }
 
     #[tokio::test]
@@ -1113,8 +1178,24 @@ mod tests {
         let (s, b) = send(&app, "GET", "/recordings/r1/known", b"").await;
         assert_eq!(s, StatusCode::OK);
         let k: Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(k["events"].as_array().unwrap().len(), 3);
-        assert_eq!(k["events"][2]["event"]["answer"], "");
+        let kinds: Vec<&str> = k["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["event"]["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["confirmed", "line_named", "written", "line_named", "written"],
+            "written: the confirmed name on each line it guesses, the second once cleared"
+        );
+        assert_eq!(k["events"][3]["event"]["answer"], "");
+        assert_eq!(k["events"][1]["event"]["was"], "Max", "the guess it replaced");
+        assert_eq!(
+            k["events"][3]["event"]["was"],
+            Value::Null,
+            "it was taught, not guessed"
+        );
         assert_eq!(
             send(&app, "DELETE", "/recordings/r1", b"").await.0,
             StatusCode::NO_CONTENT

@@ -10,7 +10,11 @@ use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
-use crate::{api::App, assemble::Line, names::Named};
+use crate::{
+    api::App,
+    assemble::Line,
+    names::{Event, Named, Pin, Span, Why},
+};
 
 /// Base of the links in transcripts, as browsers reach this server.
 pub static URL: std::sync::LazyLock<String> =
@@ -38,8 +42,8 @@ fn render(id: &str, date: &str, lines: &[Named], attendees: &[String]) -> String
         links.join(", "),
         *URL,
     );
-    for Named { line: s, name, .. } in lines {
-        let name = name.as_deref().unwrap_or("?");
+    for Named { line: s, written, .. } in lines {
+        let name = written.as_deref().unwrap_or("?");
         out += &format!(
             "**{name}** ({}, [{}]({}/r/{id}/audio.ogg#t={})): {}\n",
             s.track,
@@ -67,7 +71,7 @@ fn has_id(path: &Path, id: &str) -> bool {
 
 /// The transcript of `id` in `vault`: the cached file name if it still holds it, else a
 /// rescan of `*.md`.
-fn locate(vault: &Path, id: &str, cached: Option<&str>) -> std::io::Result<Option<PathBuf>> {
+pub(crate) fn locate(vault: &Path, id: &str, cached: Option<&str>) -> std::io::Result<Option<PathBuf>> {
     if let Some(p) = cached.map(|c| vault.join(c)).filter(|p| has_id(p, id)) {
         return Ok(Some(p));
     }
@@ -156,10 +160,89 @@ pub(crate) fn progress(
     Ok((shown, done_ms, total_ms))
 }
 
+/// The name each line shows, by track and start.
+pub(crate) type Shown = std::collections::HashMap<(String, i64), Option<String>>;
+
+pub(crate) fn shown(r: &crate::names::Resolved) -> Shown {
+    r.lines
+        .iter()
+        .map(|l| ((l.line.track.clone(), l.line.start_ms), l.name.clone()))
+        .collect()
+}
+
+/// Which guesses a write puts in the transcript, besides the ones written before and a
+/// label's confirmed name on its lines.
+pub enum Guesses {
+    /// No other: what was taught in other recordings since waits for the user.
+    Kept,
+    /// The ones a naming in this recording changed, given what its lines showed before it.
+    Followed(Shown),
+    /// All, as resolved now: the first write, or after everything changed.
+    Fresh,
+    /// All, because the user asked for them.
+    Accepted,
+}
+
+/// Takes the names in transcripts written before guesses were pinned as their pins, so the
+/// page shows where they differ from today's guesses. A note whose lines no longer match
+/// its recording is skipped.
+// ponytail: tried at every start for each recording without a `written` event; delete once
+// the old transcripts are adopted.
+pub(crate) fn adopt(db: &Connection, vault: &Path) -> Result<()> {
+    let notes: Vec<(String, String)> = db
+        .prepare(
+            "SELECT id, vault_path FROM recordings r WHERE status = 'done' AND vault_path IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.recording = r.id
+                             AND json_extract(e.event, '$.kind') = 'written')",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let (library, rules) = (crate::names::library(db)?, crate::names::Rules::from_env());
+    for (id, path) in notes {
+        let path = vault.join(path);
+        let Some(text) = has_id(&path, &id)
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+        else {
+            continue;
+        };
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|l| Some(l.strip_prefix("**")?.split_once("** (")?.0))
+            .collect();
+        let r = crate::names::resolve(&crate::names::load(db, &id, &library)?, &rules);
+        if names.len() != r.lines.len() {
+            continue;
+        }
+        let pins: Vec<Pin> = r
+            .lines
+            .iter()
+            .zip(names)
+            .filter(|(l, n)| l.state != crate::names::State::Taught && *n != "?")
+            .map(|(l, n)| Pin {
+                track: l.line.track.clone(),
+                span: Span {
+                    start_ms: l.line.start_ms,
+                    end_ms: l.line.end_ms,
+                },
+                name: Some(n.to_string()),
+            })
+            .collect();
+        if !pins.is_empty() {
+            let event = Event::Written {
+                pins,
+                why: Why::Adopted,
+            };
+            crate::names::record(db, &id, &[event])?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes the transcript of `id`, over its note wherever it was renamed to in the vault
-/// folder. A note that was moved out or deleted is left alone, and a recording without
-/// speech gets none.
-pub async fn write(app: &App, id: &str) -> Result<()> {
+/// folder, and records the guesses it newly shows. A note that was moved out or deleted is
+/// left alone, and a recording without speech gets none.
+pub async fn write(app: &App, id: &str, guesses: Guesses) -> Result<()> {
     let db = app.db.lock().await;
     let (started_ms, cached): (i64, Option<String>) = db.query_row(
         "SELECT started_ms, vault_path FROM recordings WHERE id = ?1",
@@ -167,28 +250,45 @@ pub async fn write(app: &App, id: &str) -> Result<()> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let library = crate::names::library(&db)?;
-    let r = crate::names::resolve(
+    let mut r = crate::names::resolve(
         &crate::names::load(&db, id, &library)?,
         &crate::names::Rules::from_env(),
     );
     drop(db);
+    let pins = r.write(|l| match &guesses {
+        Guesses::Kept => false,
+        Guesses::Followed(before) => before
+            .get(&(l.line.track.clone(), l.line.start_ms))
+            .is_some_and(|b| *b != l.name),
+        Guesses::Fresh | Guesses::Accepted => true,
+    });
+    let confirmed: crate::names::Names = r
+        .speakers
+        .iter()
+        .filter_map(|(l, s)| Some((l.clone(), s.name.clone()?)))
+        .collect();
+    let attendees = crate::names::attendees(&confirmed, r.lines.iter().filter_map(|l| l.written.as_ref()));
     let target = locate(&app.vault, id, cached.as_deref())?;
     if r.lines.is_empty() || (target.is_none() && cached.is_some()) {
         return Ok(());
     }
     let start = Timestamp::from_millisecond(started_ms)?.to_zoned(app.tz.clone());
-    let content = render(
-        id,
-        &start.strftime("%Y-%m-%d %H:%M").to_string(),
-        &r.lines,
-        &r.attendees,
-    );
+    let content = render(id, &start.strftime("%Y-%m-%d %H:%M").to_string(), &r.lines, &attendees);
     let base = start.strftime("%Y-%m-%d %H%M Meeting").to_string();
     let name = put(&app.vault, id, target.as_deref(), &base, &content)?;
-    app.db
-        .lock()
-        .await
-        .execute("UPDATE recordings SET vault_path = ?2 WHERE id = ?1", params![id, name])?;
+    let db = app.db.lock().await;
+    db.execute("UPDATE recordings SET vault_path = ?2 WHERE id = ?1", params![id, name])?;
+    if !pins.is_empty() {
+        let event = Event::Written {
+            pins,
+            why: match guesses {
+                Guesses::Kept | Guesses::Followed(_) => Why::Followed,
+                Guesses::Fresh => Why::Fresh,
+                Guesses::Accepted => Why::Accepted,
+            },
+        };
+        crate::names::record(&db, id, &[event])?;
+    }
     Ok(())
 }
 
@@ -213,7 +313,7 @@ pub async fn run(app: Arc<App>) {
 }
 
 async fn done(app: &App, id: &str) -> Result<()> {
-    write(app, id).await?;
+    write(app, id, Guesses::Fresh).await?;
     app.db.lock().await.execute(
         "UPDATE recordings SET status = 'done', done_ms = ?2 WHERE id = ?1",
         params![id, crate::db::now_ms()],
@@ -259,6 +359,8 @@ mod tests {
                 let name = line.speaker.as_ref().and_then(|l| names.get(l)).cloned();
                 let state = if name.is_some() { State::Guessed } else { State::Unknown };
                 Named {
+                    written: name.clone(),
+                    pin: None,
                     name,
                     line,
                     line_name: None,
@@ -266,7 +368,7 @@ mod tests {
                 }
             })
             .collect();
-        let attendees = crate::names::attendees(&names, &lines);
+        let attendees = crate::names::attendees(&names, lines.iter().filter_map(|l| l.name.as_ref()));
         assert_eq!(
             render("r1", "2026-09-24 14:00", &lines, &attendees),
             "---\nid: r1\ndate: 2026-09-24 14:00\nattendees: [\"[[Max]]\", \"[[Bob]]\"]\n\
@@ -358,13 +460,17 @@ mod tests {
                      ('r1', 0, '{"kind":"confirmed","label":"remote/S1","answer":"Bob"}');"#,
             )
             .unwrap();
-        write(&app, "r1").await.unwrap();
+        write(&app, "r1", Guesses::Kept).await.unwrap();
         let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
         assert!(text.contains("attendees: [\"[[Bob]]\"]\n"), "{text}");
         assert!(text.contains("**Bob** (remote, [00:01:01]"), "{text}");
+        assert!(
+            text.contains("**?** (room, [00:00:01]"),
+            "unconfirmed: its pin is void\n{text}"
+        );
 
-        // A suggestion (room/S1 sounds like Alice, known from another recording) is written as
-        // a guess.
+        // A new guess (room/S1 sounds like Alice, known from another recording) waits until
+        // the guesses are written.
         app.db
             .lock()
             .await
@@ -374,14 +480,60 @@ mod tests {
                  INSERT INTO voices (name, embedding, recording, label) VALUES ('Alice', x'0000803f', 'old', 'room/S1');",
             )
             .unwrap();
-        write(&app, "r1").await.unwrap();
+        write(&app, "r1", Guesses::Kept).await.unwrap();
+        let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
+        assert!(text.contains("attendees: [\"[[Bob]]\"]\n"), "{text}");
+        assert!(text.contains("**?** (room, [00:00:01]"), "{text}");
+        // Nor does a naming here that left it as it was take it along.
+        let before = {
+            let db = app.db.lock().await;
+            let library = crate::names::library(&db).unwrap();
+            let known = crate::names::load(&db, "r1", &library).unwrap();
+            shown(&crate::names::resolve(&known, &crate::names::Rules::from_env()))
+        };
+        write(&app, "r1", Guesses::Followed(before.clone())).await.unwrap();
+        let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
+        assert!(text.contains("**?** (room, [00:00:01]"), "{text}");
+        // One that changed it does.
+        let before: Shown = before.into_keys().map(|k| (k, None)).collect();
+        write(&app, "r1", Guesses::Followed(before)).await.unwrap();
+        let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
+        assert!(text.contains("**Alice** (room, [00:00:01]"), "{text}");
+        app.db
+            .lock()
+            .await
+            .execute("DELETE FROM events WHERE seq = (SELECT MAX(seq) FROM events)", [])
+            .unwrap();
+        write(&app, "r1", Guesses::Accepted).await.unwrap();
         let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
         assert!(text.contains("attendees: [\"[[Bob]]\", \"[[Alice]]\"]\n"), "{text}");
+        assert!(text.contains("**Alice** (room, [00:00:01]"), "{text}");
+        assert_eq!(
+            one(&app, "SELECT group_concat(json_extract(event, '$.why')) FROM events WHERE json_extract(event, '$.kind') = 'written'").await,
+            "fresh,followed,accepted",
+            "the first write, Bob's confirmed name, then the accepted one (the followed one undone)"
+        );
+
+        // Written, it stays when the guess goes away: Alice's voice is unlearned.
+        app.db.lock().await.execute("DELETE FROM voices", []).unwrap();
+        write(&app, "r1", Guesses::Kept).await.unwrap();
+        let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
+        assert!(text.contains("**Alice** (room, [00:00:01]"), "{text}");
+
+        // A transcript from before pins is adopted: its names are what was written.
+        app.db
+            .lock()
+            .await
+            .execute("DELETE FROM events WHERE json_extract(event, '$.kind') = 'written'", [])
+            .unwrap();
+        adopt(&*app.db.lock().await, &app.vault).unwrap();
+        write(&app, "r1", Guesses::Kept).await.unwrap();
+        let text = std::fs::read_to_string(app.vault.join("Kickoff.md")).unwrap();
         assert!(text.contains("**Alice** (room, [00:00:01]"), "{text}");
 
         // Moved out: left alone, not recreated.
         std::fs::remove_file(app.vault.join("Kickoff.md")).unwrap();
-        write(&app, "r1").await.unwrap();
+        write(&app, "r1", Guesses::Accepted).await.unwrap();
         assert_eq!(std::fs::read_dir(&app.vault).unwrap().count(), 0);
     }
 

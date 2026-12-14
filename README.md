@@ -126,7 +126,15 @@ link: http://homeserver:8765/#01J8X...
   shows its name when taught or guessed, else `?` (see Learning names).
   `link` opens the recording on the web page.
 - The whole file is the server's: it is rewritten whenever you name a
-  speaker on the web page, and edits made in Obsidian are lost then. A
+  speaker on the web page, and edits made in Obsidian are lost then.
+- Guesses in it are **pinned**: once written, a guess stays as it is when
+  names taught in another meeting change what the page guesses, until you
+  press "Write guesses" on the page. Naming in the meeting itself is written
+  at once, with everything it changes there: the named line or speaker, and
+  every guess that naming made or changed. The first write, and the one after
+  a rediarize or "Forget names", takes every guess. Each write is logged with
+  why it happened (`fresh`, `followed` a naming, `accepted` by you, or
+  `adopted` from a note written before pins) and the lines it changed. A
   recording without any speech, or one that failed, gets no file. Writes go
   to a temp file in `mictap/` that is renamed over the transcript.
 - Filenames are `YYYY-MM-DD HHMM Meeting.md`. Rename freely: the server finds
@@ -137,7 +145,9 @@ link: http://homeserver:8765/#01J8X...
 
 Everything done to a recording's names is kept as a log of **events**: a label
 confirmed, with the samples heard and whether its whole track was named at
-once; a line named or cleared; a rediarize. Appended, never edited. The voices
+once; a line named or cleared (both with the guess they replaced, kept raw for
+tuning; nothing weighs it yet); a rediarize; a forget; guesses written to the
+transcript, and why. Appended, never edited. The voices
 it teaches and the names shown are derived from it anew (the voices cached per
 recording and rebuilt at startup), so a change to the rules below applies to
 what was taught before. `GET /recordings/{id}/known` exports what resolution
@@ -183,8 +193,9 @@ taught from that very line), the best name when at least
 ahead of every other name. Either one alone, or both agreeing, is the guess;
 when they disagree the line is unknown and worth a look, as is a line with
 neither or a line named `?`. Guesses are computed on every read, so teaching
-one line can change others at once; a transcript is rewritten when its own
-recording's names change.
+one line can change others at once: in its own recording those are written
+with it, in other recordings the transcript keeps the guesses it has until
+you have them written (see Transcripts).
 
 A cluster can hold more than one voice: two people sherpa lumped together, or
 a far meeting room where several people share one mic. Assembly splits each
@@ -244,7 +255,13 @@ move it line by line). Beside the transcript, "Who is this?" asks about each
 label with no name or suggestion in turn with three of its lines: pick a name
 or `?` (several people, don't know), and ✓ confirms it, the lines not named on
 their own taught as heard. Every change is saved at once and rewrites the
-transcript in the vault.
+transcript in the vault. A guess the note does not show (made or changed by
+what was taught in another meeting since) has its name in orange, with the note's name as its
+tooltip, and the bar counts them. "Redo" in that bar folds out three actions:
+"Write guesses" makes the note say what the page shows (`POST
+/recordings/{id}/rewrite`), "Forget names" drops every name given in this
+meeting, line names too (`POST /recordings/{id}/forget`), and "Redo speakers"
+is `mictap rediarize`.
 
 ## Upload
 

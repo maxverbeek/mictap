@@ -49,8 +49,19 @@
   .counts { display: flex; gap: 1.4rem; align-items: baseline; font-size: .9em; margin: 0 0 1.6rem; padding: .45rem 0;
     border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); color: var(--muted); }
   .counts .taught { font-weight: 600; color: var(--fg); }
-  .counts button { margin-left: auto; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 .7rem; }
-  .counts button:disabled { color: var(--muted); border-color: var(--line); cursor: default; }
+  .counts .unwritten { color: var(--warn); }
+  .counts > button { margin-left: auto; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 .7rem; }
+  .counts > button:disabled { color: var(--muted); border-color: var(--line); cursor: default; }
+  .redo { position: relative; }
+  .redo summary { cursor: pointer; list-style: none; border: 1px solid var(--line); border-radius: 999px; padding: 0 .7rem; }
+  .redo summary::-webkit-details-marker { display: none; }
+  .redo summary:hover, .redo[open] summary { border-color: var(--accent); color: var(--accent); }
+  .redo div { position: absolute; z-index: 3; right: 0; top: calc(100% + .3rem); width: 18rem; padding: .3rem;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(0, 0, 0, .12); }
+  .redo button { display: block; width: 100%; text-align: left; padding: .35rem .6rem; border-radius: 5px; color: var(--fg); }
+  .redo button:hover:not(:disabled) { background: var(--hl); }
+  .redo button:disabled { cursor: default; opacity: .5; }
+  .redo small { display: block; color: var(--muted); line-height: 1.35; }
   .cols { display: grid; grid-template-columns: minmax(0, 44rem) 19rem; justify-content: space-between; gap: 4rem; align-items: start; }
   aside { position: sticky; top: 1rem; }
   .ask { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: .7rem .9rem .8rem; }
@@ -92,7 +103,7 @@
   .line b { font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .line.taught b { font-weight: 600; color: var(--fg); }
   .line.unknown { background: var(--warnbg); }
-  .line.unknown b { color: var(--warn); }
+  .line.unknown b, .line.unwritten b { color: var(--warn); }
   .line.same b { opacity: .5; }
   .line.playing, .line.named:hover { background: var(--hl); }
 
@@ -154,7 +165,8 @@ const short = label => label.split("/")[1];
 async function api(path, opts) {
   const res = await fetch(path, opts);
   if (!res.ok) throw new Error(await res.text() || res.statusText);
-  return res.status === 204 ? null : res.json();
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
 }
 const put = (path, body) => api(path, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
@@ -198,6 +210,7 @@ seek.oninput = () => { stopAt = null; player.currentTime = +seek.value; };
 
 function closeMenu() { menu?.remove(); menu = null; focus = null; }
 addEventListener("click", closeMenu);
+addEventListener("click", e => { if (!e.target.closest(".redo")) document.querySelector(".redo[open]")?.removeAttribute("open"); }, true);
 addEventListener("keydown", e => {
   if (!cur || e.target.tagName === "INPUT" || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "Escape") closeMenu();
@@ -271,6 +284,10 @@ function shown(seg) {
 }
 
 function fail(err) { cur.err.textContent = err.message; }
+
+// The note shows another name for this line than the page: a guess made or changed since the
+// note's guesses were written.
+const unwritten = seg => cur.r.note && seg.state !== "taught" && (seg.written ?? "?") !== (seg.name ?? "?");
 
 // Naming a line from its menu moves the menu on to the next unknown line (the card's: the next
 // sample; click it to hear it), so the lines to check are named without reaching for each; a
@@ -424,6 +441,8 @@ function paint() {
     const { n, state } = shown(seg);
     who.textContent = n;
     for (const s of ["taught", "guessed", "unknown"]) el.classList.toggle(s, s === state);
+    el.classList.toggle("unwritten", unwritten(seg));
+    who.title = unwritten(seg) ? `The note says ${seg.written ?? "?"}` : "";
     const key = n + "/" + state;
     el.classList.toggle("same", state !== "unknown" && key === prev);
     prev = key;
@@ -441,12 +460,33 @@ function paint() {
   ]));
   const c = cur.r.counts;
   const first = cur.transcript.find(x => x.seg.state === "unknown");
+  const differ = cur.r.lines.filter(unwritten).length;
   cur.counts.hidden = !cur.r.lines.length;
-  cur.counts.replaceChildren(
+  const redo = (path, name, what, ask, disabled) => h("button", { disabled, onclick: async () => {
+    if (ask && !confirm(ask)) return;
+    try {
+      await api(`/recordings/${encodeURIComponent(cur.id)}/${path}`, { method: "POST" });
+      known = null;
+      pick = {};
+      await route();
+    } catch (err) { fail(err); }
+  } }, name, h("small", {}, what));
+  cur.counts.replaceChildren(...nodes([
     h("span", { className: "taught" }, `${c.taught.toLocaleString("en")} taught`),
     h("span", {}, `${c.guessed.toLocaleString("en")} guessed`),
+    differ ? h("span", { className: "unwritten", title: "Lines whose name here is not the one in the Obsidian note" },
+      `${differ.toLocaleString("en")} not in note`) : null,
     h("button", { disabled: !first || !cur.r.editable, title: "Name the first unknown line",
-      onclick: e => { e.stopPropagation(); focusLine(first.seg, false, false); } }, `? ${c.unknown} unknown`));
+      onclick: e => { e.stopPropagation(); focusLine(first.seg, false, false); } }, `? ${c.unknown} unknown`),
+    cur.r.editable && h("details", { className: "redo" }, h("summary", {}, "Redo"), h("div", {},
+      redo("rewrite", "Write guesses", !cur.r.note ? "The note was moved or deleted."
+        : differ ? `Make the Obsidian note say what this page shows: ${differ} ${differ === 1 ? "line differs" : "lines differ"}, in orange.`
+        : "The Obsidian note already says what this page shows.", null, !cur.r.note || !differ),
+      redo("forget", "Forget names", "Drop every name given in this meeting and guess them all anew.",
+        "Forget every name given in this meeting, and the voices learned from them?"),
+      redo("rediarize", "Redo speakers", cur.audio ? "Detect who speaks when from the audio again. Takes minutes; speaker names go, line names stay."
+        : "Needs the audio, which is gone.", "Detect the speakers again? The speaker names of this meeting are dropped.", !cur.audio))),
+  ]));
   player.dispatchEvent(new Event("timeupdate"));
 }
 

@@ -375,7 +375,7 @@ async fn backfill(app: &App, tried: &mut HashSet<String>) -> Result<bool> {
     tried.insert(id.clone());
     let samples = tracks(app, &id, false).await?;
     let n = line_voices(app, &id, samples.into_iter().map(|(t, (_, s))| (t, s)).collect()).await?;
-    crate::vault::write(app, &id).await?;
+    crate::vault::write(app, &id, crate::vault::Guesses::Kept).await?;
     eprintln!("{id}: backfilled {n} line voices");
     Ok(true)
 }

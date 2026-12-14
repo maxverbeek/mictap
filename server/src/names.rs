@@ -44,7 +44,7 @@ impl Span {
         (self.start_ms + self.end_ms) / 2
     }
 
-    fn holds(self, ms: i64) -> bool {
+    pub(crate) fn holds(self, ms: i64) -> bool {
         self.start_ms <= ms && ms < self.end_ms
     }
 
@@ -137,17 +137,54 @@ pub(crate) enum Event {
         answer: Answer,
         #[serde(default)]
         heard: Vec<Heard>,
+        /// The name suggested for it then. Raw, like `Seen`; nothing weighs it yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<String>,
         #[serde(default)]
         scope: Scope,
     },
     /// One line named, `?`, or cleared.
-    LineNamed { track: String, span: Span, answer: Answer },
+    LineNamed {
+        track: String,
+        span: Span,
+        answer: Answer,
+        /// The name the line showed as a guess then. Raw; nothing weighs it yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<String>,
+    },
     /// A guessed line played under the name it showed and not renamed. Raw; weighed nowhere
     /// yet, and never a voice.
     Seen { track: String, span: Span, shown: String },
     /// The recording was diarized anew: its labels, and what was confirmed for them, are
     /// gone. Line names are kept by time.
     Rediarized,
+    /// Everything named in the recording so far is dropped, line names too.
+    Forgotten,
+    /// Guesses were written to the transcript, where they stay until written again.
+    Written { pins: Vec<Pin>, why: Why },
+}
+
+/// Why guesses were written. Raw, for what it says about how much the user saw them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Why {
+    /// The first transcript, or one after everything changed: nobody looked yet.
+    Fresh,
+    /// They followed from the naming logged just before: the user was naming this recording.
+    Followed,
+    /// The user asked for the guesses changed by what was taught elsewhere.
+    Accepted,
+    /// Read back from a transcript written before pins.
+    Adopted,
+}
+
+/// A guess as the transcript shows it, kept by track and time like a line name. No name:
+/// the transcript shows `?` there again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Pin {
+    pub track: String,
+    pub span: Span,
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -297,6 +334,10 @@ struct LineName<'a> {
 struct Folded<'a> {
     labels: BTreeMap<&'a str, Confirm<'a>>,
     line_names: Vec<LineName<'a>>,
+    /// The pins in force, each with the event that wrote it.
+    pins: Vec<(&'a Pin, Seq)>,
+    /// Per label the last time it was answered: the pins on its lines from before are void.
+    answered: BTreeMap<&'a str, Seq>,
 }
 
 fn fold(events: &[Logged]) -> Folded<'_> {
@@ -306,6 +347,7 @@ fn fold(events: &[Logged]) -> Folded<'_> {
             Event::Confirmed {
                 label, answer, heard, ..
             } => {
+                f.answered.insert(label, l.seq);
                 if *answer == Answer::Clear {
                     f.labels.remove(label.as_str());
                     continue;
@@ -335,7 +377,10 @@ fn fold(events: &[Logged]) -> Folded<'_> {
                     },
                 );
             }
-            Event::LineNamed { track, span, answer } => {
+            Event::LineNamed {
+                track, span, answer, ..
+            } => {
+                f.pins.retain(|(p, _)| !(p.track == *track && p.span.overlaps(*span)));
                 for (_, c) in f.labels.iter_mut().filter(|(l, _)| self::track(l) == track) {
                     for h in c.heard.iter_mut().filter(|h| h.span.overlaps(*span)) {
                         h.voided = true;
@@ -352,7 +397,21 @@ fn fold(events: &[Logged]) -> Folded<'_> {
                 }
             }
             Event::Seen { .. } => {}
-            Event::Rediarized => f.labels.clear(),
+            Event::Rediarized => {
+                f = Folded {
+                    line_names: f.line_names,
+                    ..Default::default()
+                }
+            }
+            Event::Forgotten => f = Folded::default(),
+            Event::Written { pins, .. } => {
+                for p in pins {
+                    f.pins.retain(|(q, _)| !(q.track == p.track && q.span.overlaps(p.span)));
+                    if p.name.is_some() {
+                        f.pins.push((p, l.seq));
+                    }
+                }
+            }
         }
     }
     f
@@ -593,6 +652,11 @@ pub(crate) struct Named {
     pub name: Option<String>,
     pub line_name: Option<String>,
     pub state: State,
+    /// The name the transcript shows for it: what it taught, else its pin, else its label's
+    /// confirmed name when that is its guess. Other guesses wait to be written.
+    pub written: Option<String>,
+    #[serde(skip)]
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -615,6 +679,29 @@ pub(crate) struct Resolved {
 }
 
 impl Resolved {
+    /// Makes the transcript show the guess of every line `take` picks, besides what `written`
+    /// already holds. Returns the pins that changes, to record as `Written`.
+    pub fn write(&mut self, take: impl Fn(&Named) -> bool) -> Vec<Pin> {
+        let mut pins = vec![];
+        for l in self.lines.iter_mut().filter(|l| l.state != State::Taught) {
+            if take(l) {
+                l.written.clone_from(&l.name);
+            }
+            if l.written != l.pin {
+                l.pin.clone_from(&l.written);
+                pins.push(Pin {
+                    track: l.line.track.clone(),
+                    span: Span {
+                        start_ms: l.line.start_ms,
+                        end_ms: l.line.end_ms,
+                    },
+                    name: l.written.clone(),
+                });
+            }
+        }
+        pins
+    }
+
     /// Lines taught, guessed and unknown.
     pub fn counts(&self) -> [usize; 3] {
         let count = |s| self.lines.iter().filter(|l| l.state == s).count();
@@ -787,11 +874,30 @@ pub(crate) fn resolve(k: &Known, rules: &Rules) -> Resolved {
                     }
                 }
             };
+            let pin = f
+                .pins
+                .iter()
+                .find(|(p, at)| {
+                    p.track == e.line.track
+                        && p.span.holds(mid(e.line))
+                        && label.and_then(|l| f.answered.get(l)).is_none_or(|a| at > a)
+                })
+                .and_then(|(p, _)| p.name.clone());
+            let own = label
+                .and_then(|l| confirmed.get(l))
+                .filter(|n| name.as_ref() == Some(*n));
+            let written = match state {
+                State::Taught => name.clone(),
+                _ if e.line_name.is_some() => None,
+                _ => pin.clone().or(own.cloned()),
+            };
             Named {
                 line: e.line.clone(),
                 name,
                 line_name: e.line_name.map(String::from),
                 state,
+                written,
+                pin,
             }
         })
         .collect();
@@ -808,7 +914,7 @@ pub(crate) fn resolve(k: &Known, rules: &Rules) -> Resolved {
             (l.to_string(), speaker)
         })
         .collect();
-    let attendees = attendees(&confirmed, &lines);
+    let attendees = attendees(&confirmed, lines.iter().filter_map(|l| l.name.as_ref()));
     Resolved {
         lines,
         speakers,
@@ -819,15 +925,11 @@ pub(crate) fn resolve(k: &Known, rules: &Rules) -> Resolved {
 
 /// Who attended: the confirmed names in label order, then the names lines show in order, once
 /// each.
-pub(crate) fn attendees(names: &Names, lines: &[Named]) -> Vec<String> {
+pub(crate) fn attendees<'a>(names: &'a Names, shown: impl Iterator<Item = &'a String>) -> Vec<String> {
     let mut labels: Vec<&String> = names.keys().collect();
     labels.sort_by_key(|l| crate::vault::label_order(l));
     let mut out: Vec<String> = vec![];
-    for n in labels
-        .into_iter()
-        .map(|l| &names[l])
-        .chain(lines.iter().filter_map(|l| l.name.as_ref()))
-    {
+    for n in labels.into_iter().map(|l| &names[l]).chain(shown) {
         if n != "?" && !out.contains(n) {
             out.push(n.clone());
         }
@@ -1096,6 +1198,7 @@ mod tests {
             answer: Answer::parse(Some(name)),
             heard: vec![],
             scope: Scope::Label,
+            was: None,
         }
     }
 
@@ -1112,6 +1215,7 @@ mod tests {
                 })
                 .collect(),
             scope: Scope::Label,
+            was: None,
         }
     }
 
@@ -1120,6 +1224,7 @@ mod tests {
             track: "room".into(),
             span: Span { start_ms, end_ms },
             answer: Answer::parse(name),
+            was: None,
         }
     }
 
@@ -1184,6 +1289,7 @@ mod tests {
             answer: Answer::Unsure,
             heard: vec![],
             scope: Scope::Track,
+            was: None,
         };
         let json = serde_json::to_string(&e).unwrap();
         assert_eq!(
@@ -1437,6 +1543,7 @@ mod tests {
                     end_ms: 2_000,
                 },
                 answer: Answer::parse(Some("Bob")),
+                was: None,
             },
         ];
         let want = [(Some("Max"), Guessed), (Some("Alice"), Taught), (None, Unknown)];
@@ -1804,6 +1911,80 @@ mod tests {
         let r = resolve(&known(&events, s, &[]), &R);
         assert_eq!(r.speakers["room/S1"].name, None);
         assert_eq!(shown(&r), [(None, Unknown), (Some("Alice"), Taught)]);
+    }
+
+    #[test]
+    fn forgetting_drops_the_line_names_too_and_what_is_named_after_counts() {
+        let s = Structure {
+            clusters: vec![cluster("room/S1", &[1.0, 0.0])],
+            lines: vec![line("room", 0, 2_000, "room/S1"), line("room", 2_000, 4_000, "room/S1")],
+            line_voices: vec![lv(2_000, 4_000, &[0.0, 1.0])],
+            ..Default::default()
+        };
+        let mut events = vec![
+            confirm("room/S1", "Max"),
+            name_line(2_000, 4_000, Some("Alice")),
+            Event::Forgotten,
+        ];
+        assert!(teach(&events, &s).is_empty());
+        events.push(confirm("room/S1", "Bob"));
+        let voices = teach(&events, &s);
+        assert_eq!(voices.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Bob"]);
+        let r = resolve(&known(&events, s, &[]), &R);
+        assert!(shown(&r).iter().all(|(n, _)| *n == Some("Bob")), "{:?}", shown(&r));
+    }
+
+    #[test]
+    fn a_written_guess_stays_until_written_again_or_its_label_is_answered() {
+        let s = || Structure {
+            clusters: vec![cluster("room/S1", &[1.0, 0.0])],
+            lines: vec![line("room", 0, 2_000, "room/S1")],
+            ..Default::default()
+        };
+        let (alice, bob) = (
+            [lib("Alice", "room/S1", &[1.0, 0.0])],
+            [lib("Bob", "room/S1", &[1.0, 0.0])],
+        );
+        let state = |r: &Resolved| (r.lines[0].name.clone(), r.lines[0].written.clone());
+        let some = |n: &str| Some(n.to_string());
+
+        let mut r = resolve(&known(&[], s(), &alice), &R);
+        assert_eq!(state(&r), (some("Alice"), None), "a guess waits");
+        assert!(r.write(|_| false).is_empty());
+        let pins = r.write(|_| true);
+        assert_eq!(state(&r), (some("Alice"), some("Alice")));
+        let mut events = vec![Event::Written {
+            pins,
+            why: Why::Accepted,
+        }];
+
+        let mut r = resolve(&known(&events, s(), &bob), &R);
+        assert_eq!(
+            state(&r),
+            (some("Bob"), some("Alice")),
+            "the guess changed, the transcript not"
+        );
+        assert!(r.write(|_| false).is_empty());
+        assert_eq!(r.write(|_| true)[0].name, some("Bob"));
+
+        events.push(confirm("room/S1", "Max"));
+        let mut r = resolve(&known(&events, s(), &bob), &R);
+        assert_eq!(
+            state(&r),
+            (some("Max"), some("Max")),
+            "a confirmed name is written at once"
+        );
+        events.push(Event::Written {
+            pins: r.write(|_| false),
+            why: Why::Followed,
+        });
+        events.push(confirm("room/S1", ""));
+        let r = resolve(&known(&events, s(), &bob), &R);
+        assert_eq!(
+            state(&r),
+            (some("Bob"), None),
+            "unconfirmed: what was written for it is void"
+        );
     }
 
     #[test]
